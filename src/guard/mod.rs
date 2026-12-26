@@ -24,13 +24,14 @@ use windows::Win32::System::RemoteDesktop::{
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClassNameW, GetForegroundWindow,
-    GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, KillTimer, PostMessageW, RegisterClassExW,
-    SetTimer, UnregisterClassW, CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, OBJID_WINDOW,
-    PBT_APMPOWERSTATUSCHANGE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
-    WM_POWERBROADCAST, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW, GetClassNameW,
+    GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, KillTimer,
+    PostMessageW, RegisterClassExW, SetTimer, UnregisterClassW, CHILDID_SELF,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, OBJID_WINDOW, PBT_APMPOWERSTATUSCHANGE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_POWERBROADCAST, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
 pub use state::{GuardPolicy, GuardState, PauseReasons};
@@ -41,12 +42,28 @@ const GUARD_CLASS_NAME: PCWSTR = w!("FastWallpaperGuardEventWindow");
 const TIMER_OCCLUSION_DEBOUNCE_ID: usize = 10;
 const OCCLUSION_DEBOUNCE_MS: u32 = 180;
 const WM_APP_GUARD_SYNC: u32 = WM_APP + 1;
+const WM_APP_RELOAD: u32 = WM_APP + 2;
 
 static GUARD_EVENT_HWND: AtomicIsize = AtomicIsize::new(0);
 static DIRTY_POWER: AtomicBool = AtomicBool::new(false);
 static DIRTY_OCCLUSION: AtomicBool = AtomicBool::new(false);
 static DIRTY_SESSION: AtomicBool = AtomicBool::new(false);
 static SESSION_LOCKED_SIGNAL: AtomicBool = AtomicBool::new(false);
+static RELOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Localiza a janela oculta `FastWallpaperGuardEventWindow` do daemon ativo e envia
+/// `WM_APP_RELOAD` via `PostMessageW` (IPC ultraleve sem threads extras).
+pub fn signal_daemon_reload() -> bool {
+    // SAFETY: `FindWindowW` consulta a janela top-level oculta do daemon na sessao atual.
+    let Ok(hwnd) = (unsafe { FindWindowW(GUARD_CLASS_NAME, PCWSTR::null()) }) else {
+        return false;
+    };
+    if hwnd.is_invalid() {
+        return false;
+    }
+    // SAFETY: `PostMessageW` e thread/process-safe e acorda o `GetMessageW` do daemon.
+    unsafe { PostMessageW(hwnd, WM_APP_RELOAD, WPARAM(0), LPARAM(0)).is_ok() }
+}
 
 /// Guardiao 100% event-driven com janela top-level oculta propria e hooks de oclusao.
 pub struct PowerOcclusionGuard {
@@ -70,6 +87,7 @@ impl PowerOcclusionGuard {
         DIRTY_OCCLUSION.store(false, Ordering::SeqCst);
         DIRTY_SESSION.store(false, Ordering::SeqCst);
         SESSION_LOCKED_SIGNAL.store(false, Ordering::SeqCst);
+        RELOAD_REQUESTED.store(false, Ordering::SeqCst);
 
         // SAFETY: `GetModuleHandleW(None)` retorna o HMODULE valido do executavel atual.
         let hinstance: HINSTANCE = unsafe {
@@ -179,11 +197,13 @@ impl PowerOcclusionGuard {
         })
     }
 
-    /// Aplica imediatamente o estado atual do guardiao ao `MpvPlayer` (usado no startup).
-    pub fn apply_to_player(&mut self, player: &mut MpvPlayer) -> Result<()> {
+    /// Aplica imediatamente o estado atual do guardiao ao `MpvPlayer` (usado no startup/reload).
+    pub fn apply_to_player(&mut self, player: Option<&mut MpvPlayer>) -> Result<()> {
         let paused = self.state.is_paused();
         let reasons = self.state.reasons();
-        player.set_paused(paused)?;
+        if let Some(mpv) = player {
+            mpv.set_paused(paused)?;
+        }
 
         if paused {
             println!("[guard] PAUSED (motivos: {})", reasons.format_active());
@@ -194,8 +214,61 @@ impl PowerOcclusionGuard {
         Ok(())
     }
 
+    /// Retorna `true` uma vez quando o daemon recebeu `WM_APP_RELOAD` via IPC.
+    pub fn take_reload_requested(&self) -> bool {
+        RELOAD_REQUESTED.swap(false, Ordering::SeqCst)
+    }
+
+    /// Alterna o motivo `manual` (acionado pelo menu da bandeja) e sincroniza o player.
+    pub fn toggle_manual_pause(&mut self, player: Option<&mut MpvPlayer>) -> Result<bool> {
+        let manual = self.state.toggle_manual();
+        self.sync_player_and_log(player)?;
+        Ok(manual)
+    }
+
+    /// Atualiza a `GuardPolicy` ao vivo apos recarregar `config.toml`.
+    pub fn update_policy(
+        &mut self,
+        new_policy: GuardPolicy,
+        player: Option<&mut MpvPlayer>,
+    ) -> Result<()> {
+        let old_policy = self.state.policy();
+
+        if !old_policy.pause_on_occlusion && new_policy.pause_on_occlusion && self.hooks.is_empty()
+        {
+            self.hooks = install_occlusion_hooks()?;
+        } else if old_policy.pause_on_occlusion && !new_policy.pause_on_occlusion {
+            for hook in self.hooks.drain(..) {
+                if !hook.is_invalid() {
+                    // SAFETY: Cada `hook` foi instalado por `SetWinEventHook` nesta thread.
+                    unsafe {
+                        let _ = UnhookWinEvent(hook);
+                    }
+                }
+            }
+            // SAFETY: Cancela eventual timer de debounce pendente na janela de eventos.
+            unsafe {
+                let _ = KillTimer(self.event_hwnd, TIMER_OCCLUSION_DEBOUNCE_ID);
+            }
+        }
+
+        self.state.set_policy(new_policy);
+        if new_policy.pause_on_battery {
+            self.state.set_on_battery(query_is_on_battery());
+        }
+        if new_policy.pause_on_occlusion {
+            self.state.set_occluded(evaluate_desktop_occlusion(
+                self.host_hwnd,
+                self.event_hwnd,
+                self.wallpaper_monitor,
+            ));
+        }
+
+        self.sync_player_and_log(player)
+    }
+
     /// Processa sinais pendentes enfileirados pelos callbacks Win32 e sincroniza o `MpvPlayer`.
-    pub fn poll_and_apply(&mut self, player: &mut MpvPlayer) -> Result<()> {
+    pub fn poll_and_apply(&mut self, player: Option<&mut MpvPlayer>) -> Result<()> {
         let mut touched = false;
 
         if DIRTY_POWER.swap(false, Ordering::SeqCst) {
@@ -227,11 +300,19 @@ impl PowerOcclusionGuard {
             return Ok(());
         }
 
-        let was_paused = player.is_paused();
+        self.sync_player_and_log(player)
+    }
+
+    fn sync_player_and_log(&mut self, player: Option<&mut MpvPlayer>) -> Result<()> {
+        let was_paused = self
+            .last_logged_reasons
+            .is_some_and(PauseReasons::is_paused);
         let now_paused = self.state.is_paused();
         let reasons = self.state.reasons();
 
-        player.set_paused(now_paused)?;
+        if let Some(mpv) = player {
+            mpv.set_paused(now_paused)?;
+        }
 
         if now_paused != was_paused || (now_paused && self.last_logged_reasons != Some(reasons)) {
             if now_paused {
@@ -239,6 +320,8 @@ impl PowerOcclusionGuard {
             } else {
                 println!("[guard] RESUMED");
             }
+            self.last_logged_reasons = Some(reasons);
+        } else if !now_paused {
             self.last_logged_reasons = Some(reasons);
         }
 
@@ -542,6 +625,10 @@ unsafe extern "system" fn guard_wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_APP_GUARD_SYNC => LRESULT(0),
+        WM_APP_RELOAD => {
+            RELOAD_REQUESTED.store(true, Ordering::SeqCst);
+            LRESULT(0)
+        }
         _ => {
             // SAFETY: Delega mensagens padrao ao DefWindowProcW.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }

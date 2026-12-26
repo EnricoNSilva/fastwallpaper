@@ -98,6 +98,7 @@ pub struct MpvPlayer {
     handle: *mut MpvHandle,
     api: MpvApi,
     is_paused: bool,
+    current_file: Option<PathBuf>,
     // Mantem a DLL carregada durante todo o ciclo de vida e depois do `mpv_terminate_destroy` no Drop.
     _library: Library,
 }
@@ -131,6 +132,7 @@ impl MpvPlayer {
             handle,
             api,
             is_paused: false,
+            current_file: None,
             _library: library,
         };
 
@@ -206,8 +208,9 @@ impl MpvPlayer {
         Ok(player)
     }
 
-    /// Carrega um arquivo de video (`MP4`, `WebM`, `MKV`) ou `GIF` em loop infinito.
-    pub fn load_file(&self, path: &Path) -> Result<()> {
+    /// Carrega ou troca ao vivo um arquivo de video (`MP4`, `WebM`, `MKV`) ou `GIF` em loop
+    /// infinito usando `["loadfile", <path>, "replace"]` sem recriar o player nem o `WorkerW`.
+    pub fn load_file(&mut self, path: &Path) -> Result<()> {
         if !path.is_file() {
             return Err(anyhow!(
                 "arquivo de midia nao encontrado: '{}'",
@@ -233,9 +236,27 @@ impl MpvPlayer {
         // SAFETY: `self.handle` e valido e `args` e terminado em NULL com CStrings vivas nesta chamada.
         let status = unsafe { (self.api.mpv_command)(self.handle, args.as_ptr()) };
         self.check_status(status, "mpv_command(loadfile)")?;
+        self.current_file = Some(path.to_path_buf());
 
         println!("[mpv] Carregando midia: {}", path.display());
         Ok(())
+    }
+
+    /// Interrompe a reproducao atual e limpa `current_file` mantendo a instancia viva.
+    pub fn stop(&mut self) -> Result<()> {
+        let cmd = CString::new("stop").context("falha ao criar CString 'stop'")?;
+        let args: [*const c_char; 2] = [cmd.as_ptr(), std::ptr::null()];
+
+        // SAFETY: `self.handle` e valido e `args` e terminado em NULL.
+        let status = unsafe { (self.api.mpv_command)(self.handle, args.as_ptr()) };
+        self.check_status(status, "mpv_command(stop)")?;
+        self.current_file = None;
+        Ok(())
+    }
+
+    /// Retorna o caminho do arquivo atualmente carregado no player.
+    pub fn current_file(&self) -> Option<&Path> {
+        self.current_file.as_deref()
     }
 
     /// Pausa ou retoma a decodificacao real (`pause=yes`/`no`) sem busy-wait,
@@ -259,6 +280,7 @@ impl MpvPlayer {
     }
 
     /// Retorna o ultimo estado efetivo de pausa aplicado no `libmpv`.
+    #[allow(dead_code)]
     pub fn is_paused(&self) -> bool {
         self.is_paused
     }

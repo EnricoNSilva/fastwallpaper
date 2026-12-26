@@ -7,7 +7,10 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, BOOL, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND,
+    LPARAM, LRESULT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory6, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
 };
@@ -20,7 +23,7 @@ use windows::Win32::System::Console::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
-use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -40,6 +43,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const HOST_CLASS_NAME: PCWSTR = w!("FastWallpaperHostWindow");
+const DAEMON_MUTEX_NAME: PCWSTR = w!("Local\\FastWallpaperDaemonMutex");
 const TIMER_DURATION_ID: usize = 1;
 const TIMER_TRIM_WS_ID: usize = 2;
 const TRIM_WS_DELAY_MS: u32 = 1200;
@@ -48,6 +52,57 @@ const DARK_BG_COLOR: COLORREF = COLORREF(0x001E_1812);
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_HOST_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Trava RAII de instancia unica via Named Mutex (`Local\FastWallpaperDaemonMutex`).
+pub struct SingleInstanceGuard {
+    handle: HANDLE,
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_invalid() {
+            // SAFETY: `self.handle` foi criado por `CreateMutexW` e pertence exclusivamente a esta struct.
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+/// Tenta adquirir o mutex de instancia unica do daemon.
+/// Retorna `Ok(Some(guard))` se esta e a primeira instancia, ou `Ok(None)` se outro daemon ja existe.
+pub fn acquire_single_instance() -> Result<Option<SingleInstanceGuard>> {
+    // SAFETY: `DAEMON_MUTEX_NAME` e um PCWSTR estatico terminado em NUL; `bInitialOwner = false`.
+    let handle = unsafe {
+        CreateMutexW(None, false, DAEMON_MUTEX_NAME)
+            .context("falha ao criar mutex de instancia unica Local\\FastWallpaperDaemonMutex")?
+    };
+
+    // SAFETY: Consulta `GetLastError` imediatamente apos `CreateMutexW` na mesma thread.
+    let last_error = unsafe { GetLastError() };
+    if last_error == ERROR_ALREADY_EXISTS {
+        // SAFETY: Fecha o handle duplicado antes de retornar `None`.
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return Ok(None);
+    }
+
+    Ok(Some(SingleInstanceGuard { handle }))
+}
+
+/// Solicita encerramento limpo do loop `GetMessageW` da janela hospedeira (ex.: item Sair da bandeja).
+pub fn request_quit() {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+    let raw_hwnd = ACTIVE_HOST_HWND.load(Ordering::SeqCst);
+    if raw_hwnd != 0 {
+        let hwnd = HWND(raw_hwnd as *mut c_void);
+        // SAFETY: `PostMessageW` enfileira `WM_CLOSE` sem bloquear para encerrar o loop principal.
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct GpuAdapterInfo {
@@ -290,14 +345,21 @@ impl DesktopHost {
         self.hwnd.0 as isize
     }
 
-    /// Executa o loop de mensagens Win32 ate expirar `duration` ou receber `Ctrl+C`.
-    pub fn run_event_loop(&self, duration: Duration) -> Result<()> {
-        self.run_event_loop_with_hook(duration, || {})
+    /// Reagenda o trim one-shot de paginas frias (util ao carregar `libmpv` sob demanda no reload).
+    pub fn schedule_working_set_trim(&self) {
+        // SAFETY: `self.hwnd` pertence a thread atual; o timer e encerrado ao disparar ou no Drop.
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_TRIM_WS_ID, TRIM_WS_DELAY_MS, None);
+        }
     }
 
-    /// Executa o loop `GetMessageW` invocando `on_dispatch` apos cada mensagem processada
-    /// (permite sincronizar o guardiao event-driven na mesma thread sem busy-wait).
-    pub fn run_event_loop_with_hook<F>(&self, duration: Duration, mut on_dispatch: F) -> Result<()>
+    /// Executa o loop `GetMessageW` invocando `on_dispatch` apos cada mensagem processada.
+    /// Se `duration` for `None`, permanece residente ate receber `Sair` na bandeja ou `Ctrl+C`.
+    pub fn run_event_loop_with_hook<F>(
+        &self,
+        duration: Option<Duration>,
+        mut on_dispatch: F,
+    ) -> Result<()>
     where
         F: FnMut(),
     {
@@ -309,21 +371,16 @@ impl DesktopHost {
                 .context("falha ao registrar handler de Ctrl+C")?;
         }
 
-        let duration_ms = u32::try_from(duration.as_millis())
-            .unwrap_or(u32::MAX)
-            .max(1);
-
-        // SAFETY: `self.hwnd` pertence a thread atual; o timer e encerrado no WM_TIMER ou Drop.
-        let timer = unsafe { SetTimer(self.hwnd, TIMER_DURATION_ID, duration_ms, None) };
-        if timer == 0 {
-            return Err(anyhow!("falha ao agendar timer de duracao da janela"));
+        if let Some(dur) = duration {
+            let duration_ms = u32::try_from(dur.as_millis()).unwrap_or(u32::MAX).max(1);
+            // SAFETY: `self.hwnd` pertence a thread atual; o timer e encerrado no WM_TIMER ou Drop.
+            let timer = unsafe { SetTimer(self.hwnd, TIMER_DURATION_ID, duration_ms, None) };
+            if timer == 0 {
+                return Err(anyhow!("falha ao agendar timer de duracao da janela"));
+            }
         }
 
-        // Agenda trim unico das paginas frias de startup (libmpv-2.dll + compilador HLSL da iGPU).
-        // SAFETY: `self.hwnd` e valido nesta thread; o timer one-shot e removido ao disparar ou no Drop.
-        unsafe {
-            let _ = SetTimer(self.hwnd, TIMER_TRIM_WS_ID, TRIM_WS_DELAY_MS, None);
-        }
+        self.schedule_working_set_trim();
 
         let mut msg = MSG::default();
         loop {

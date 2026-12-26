@@ -77,6 +77,21 @@ impl GuardState {
         self.reasons.is_paused()
     }
 
+    pub fn set_policy(&mut self, policy: GuardPolicy) {
+        self.policy = policy;
+        if !policy.pause_on_battery {
+            self.reasons.on_battery = false;
+        }
+        if !policy.pause_on_occlusion {
+            self.reasons.occluded = false;
+        }
+    }
+
+    pub fn toggle_manual(&mut self) -> bool {
+        self.reasons.manual = !self.reasons.manual;
+        self.reasons.manual
+    }
+
     #[allow(dead_code)]
     pub fn set_manual(&mut self, manual: bool) {
         self.reasons.manual = manual;
@@ -180,6 +195,35 @@ mod tests {
         assert_eq!(state.reasons().format_active(), "session_locked");
 
         state.set_session_locked(false);
+        assert!(!state.is_paused());
+    }
+
+    #[test]
+    fn set_policy_and_toggle_manual_update_reasons_consistently() {
+        let mut state = GuardState::new(GuardPolicy::default());
+        state.set_on_battery(true);
+        state.set_occluded(true);
+        assert!(state.is_paused());
+
+        // Desabilitar bateria via reload limpa `on_battery`, mas mantem `occluded`.
+        state.set_policy(GuardPolicy {
+            pause_on_battery: false,
+            pause_on_occlusion: true,
+        });
+        assert!(state.is_paused());
+        assert_eq!(state.reasons().format_active(), "occluded");
+
+        // Desabilitar oclusao limpa o ultimo motivo automatico.
+        state.set_policy(GuardPolicy {
+            pause_on_battery: false,
+            pause_on_occlusion: false,
+        });
+        assert!(!state.is_paused());
+
+        // Toggle manual na bandeja pausa e retoma.
+        assert!(state.toggle_manual());
+        assert!(state.is_paused());
+        assert!(!state.toggle_manual());
         assert!(!state.is_paused());
     }
 }
