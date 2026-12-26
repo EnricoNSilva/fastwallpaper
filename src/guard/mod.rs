@@ -221,6 +221,11 @@ impl PowerOcclusionGuard {
         Ok(())
     }
 
+    /// Motivos de pausa atuais (usado no tooltip da bandeja).
+    pub fn reasons(&self) -> PauseReasons {
+        self.state.reasons()
+    }
+
     /// Retorna `true` uma vez quando o daemon recebeu `WM_APP_RELOAD` via IPC.
     pub fn take_reload_requested(&self) -> bool {
         RELOAD_REQUESTED.swap(false, Ordering::SeqCst)

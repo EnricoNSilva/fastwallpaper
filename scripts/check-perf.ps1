@@ -1,32 +1,66 @@
 <#
 .SYNOPSIS
-    Mede RAM, uso de CPU (janela de 5s) e valida via nvidia-smi que o fastwallpaper.exe
-    NAO acordou a GPU dedicada NVIDIA.
+    Mede RAM e CPU (janela de amostragem) do daemon e do processo --ui separadamente
+    e valida via nvidia-smi que o fastwallpaper.exe NAO acordou a GPU dedicada NVIDIA.
 #>
 param(
     [string]$ProcessName = "fastwallpaper",
-    [int]$SampleSeconds = 5
+    [int]$SampleSeconds = 5,
+    [double]$DaemonRamLimitMB = 60
 )
 
 Write-Host "=== fastwallpaper Performance Gate ===" -ForegroundColor Cyan
 
-$procs = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue
-if (-not $procs) {
+# Classifica cada instancia pela linha de comando (CIM): '--ui' = janela efemera, demais = daemon.
+$targets = @(
+    Get-CimInstance Win32_Process -Filter "Name='$ProcessName.exe'" -ErrorAction SilentlyContinue |
+        ForEach-Object {
+            $role = if ($_.CommandLine -match '(^|\s)--ui(\s|$)') { 'ui' } else { 'daemon' }
+            [pscustomobject]@{ Id = [int]$_.ProcessId; Role = $role }
+        }
+)
+
+if ($targets.Count -eq 0) {
     Write-Host "[WARN] Processo '$ProcessName.exe' nao esta em execucao." -ForegroundColor Yellow
 } else {
-    $cpuBefore = ($procs | Measure-Object -Property CPU -Sum).Sum
-    Start-Sleep -Seconds $SampleSeconds
-    $procsAfter = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue
-    if ($procsAfter) {
-        $cpuAfter = ($procsAfter | Measure-Object -Property CPU -Sum).Sum
-        $cores = [Environment]::ProcessorCount
-        $cpuPct = [math]::Round((($cpuAfter - $cpuBefore) / ($SampleSeconds * $cores)) * 100, 2)
-        $wsMB   = [math]::Round((($procsAfter | Measure-Object -Property WorkingSet64 -Sum).Sum) / 1MB, 2)
-        $privMB = [math]::Round((($procsAfter | Measure-Object -Property PrivateMemorySize64 -Sum).Sum) / 1MB, 2)
+    $cpuBefore = @{}
+    foreach ($t in $targets) {
+        $p = Get-Process -Id $t.Id -ErrorAction SilentlyContinue
+        if ($p) { $cpuBefore[$t.Id] = $p.TotalProcessorTime.TotalSeconds }
+    }
 
-        Write-Host ("Instancias: {0} | Working Set: {1} MB | Private Bytes: {2} MB | CPU medio ({3}s): {4}%" -f $procsAfter.Count, $wsMB, $privMB, $SampleSeconds, $cpuPct) -ForegroundColor Green
-        if ($wsMB -gt 60) {
-            Write-Host "[ALERTA] Working Set acima do teto de 60 MB!" -ForegroundColor Red
+    Start-Sleep -Seconds $SampleSeconds
+    $cores = [Environment]::ProcessorCount
+
+    foreach ($role in @('daemon', 'ui')) {
+        $label = if ($role -eq 'daemon') { 'Daemon' } else { 'UI (--ui)' }
+        $group = @($targets | Where-Object { $_.Role -eq $role })
+        if ($group.Count -eq 0) {
+            Write-Host ("[{0}] nao esta em execucao." -f $label) -ForegroundColor DarkGray
+            continue
+        }
+
+        foreach ($t in $group) {
+            $p = Get-Process -Id $t.Id -ErrorAction SilentlyContinue
+            if (-not $p) {
+                Write-Host ("[{0}] PID {1} encerrou durante a amostragem." -f $label, $t.Id) -ForegroundColor DarkGray
+                continue
+            }
+
+            $cpuPct = 0
+            if ($cpuBefore.ContainsKey($t.Id)) {
+                $delta = $p.TotalProcessorTime.TotalSeconds - $cpuBefore[$t.Id]
+                $cpuPct = [math]::Round(($delta / ($SampleSeconds * $cores)) * 100, 2)
+            }
+            $wsMB = [math]::Round($p.WorkingSet64 / 1MB, 2)
+            $privMB = [math]::Round($p.PrivateMemorySize64 / 1MB, 2)
+
+            $color = if ($role -eq 'daemon') { 'Green' } else { 'Gray' }
+            Write-Host ("[{0}] PID {1} | Working Set: {2} MB | Private Bytes: {3} MB | CPU medio ({4}s): {5}%" -f $label, $t.Id, $wsMB, $privMB, $SampleSeconds, $cpuPct) -ForegroundColor $color
+
+            if ($role -eq 'daemon' -and $wsMB -gt $DaemonRamLimitMB) {
+                Write-Host ("[ALERTA] Daemon acima do teto de {0} MB!" -f $DaemonRamLimitMB) -ForegroundColor Red
+            }
         }
     }
 }
@@ -34,7 +68,6 @@ if (-not $procs) {
 Write-Host "`n--- Verificacao dGPU (nvidia-smi) ---" -ForegroundColor Cyan
 $nvsmi = Get-Command "nvidia-smi" -ErrorAction SilentlyContinue
 if ($nvsmi) {
-    $out = & nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>&1
     $gfx = & nvidia-smi 2>&1 | Select-String -Pattern $ProcessName
     if ($gfx) {
         Write-Host "[FALHA] '$ProcessName' encontrado rodando na dGPU NVIDIA:" -ForegroundColor Red

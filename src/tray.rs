@@ -1,13 +1,19 @@
 //! Icone minimo na bandeja do sistema (`tray-icon`) integrado ao loop `GetMessageW`.
 //! Gera icone RGBA 32x32 em memoria sem arquivos `.ico` externos.
 
+use std::cell::RefCell;
+use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
+use crate::guard::PauseReasons;
+
 const ICON_SIZE: u32 = 32;
+// Limite do szTip do NOTIFYICONDATAW (128 code units incluindo NUL).
+const MAX_TOOLTIP_CHARS: usize = 127;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
@@ -17,7 +23,8 @@ pub enum TrayAction {
 }
 
 pub struct SystemTray {
-    _tray: TrayIcon,
+    tray: TrayIcon,
+    last_tooltip: RefCell<String>,
     pause_item: MenuItem,
     choose_id: MenuId,
     pause_id: MenuId,
@@ -56,7 +63,8 @@ impl SystemTray {
             .context("falha ao registrar icone na bandeja do Windows")?;
 
         Ok(Self {
-            _tray: tray,
+            tray,
+            last_tooltip: RefCell::new(String::from("fastwallpaper")),
             pause_item,
             choose_id,
             pause_id,
@@ -88,6 +96,16 @@ impl SystemTray {
         self.pause_item.set_text(label);
     }
 
+    /// Atualiza o tooltip do icone apenas quando o texto muda (evita chamadas Shell_NotifyIcon redundantes).
+    pub fn set_status_tooltip(&self, text: &str) {
+        if self.last_tooltip.borrow().as_str() == text {
+            return;
+        }
+        if self.tray.set_tooltip(Some(text)).is_ok() {
+            text.clone_into(&mut self.last_tooltip.borrow_mut());
+        }
+    }
+
     /// Abre o processo filho efemero `fastwallpaper.exe --ui`.
     pub fn spawn_ui_process() -> Result<()> {
         let exe = std::env::current_exe().context("falha ao resolver caminho do executavel atual")?;
@@ -96,6 +114,45 @@ impl SystemTray {
             .spawn()
             .context("falha ao iniciar processo filho fastwallpaper.exe --ui")?;
         Ok(())
+    }
+}
+
+/// Monta o tooltip da bandeja a partir dos motivos de pausa e do wallpaper atual.
+pub fn format_status_tooltip(reasons: PauseReasons, current_file: Option<&Path>) -> String {
+    let Some(file) = current_file else {
+        return String::from("fastwallpaper — Sem wallpaper ativo");
+    };
+
+    let header = if reasons.is_paused() {
+        let mut labels = Vec::with_capacity(4);
+        if reasons.manual {
+            labels.push("manual");
+        }
+        if reasons.on_battery {
+            labels.push("bateria");
+        }
+        if reasons.occluded {
+            labels.push("oclusão");
+        }
+        if reasons.session_locked {
+            labels.push("tela bloqueada");
+        }
+        format!("fastwallpaper — Pausado ({})", labels.join(", "))
+    } else {
+        String::from("fastwallpaper — Ativo")
+    };
+
+    let name = file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("wallpaper");
+    let full = format!("{header}\n{name}");
+    if full.chars().count() <= MAX_TOOLTIP_CHARS {
+        full
+    } else {
+        let mut cut: String = full.chars().take(MAX_TOOLTIP_CHARS - 1).collect();
+        cut.push('…');
+        cut
     }
 }
 
@@ -154,7 +211,36 @@ fn generate_icon_rgba_32x32() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{generate_icon_rgba_32x32, ICON_SIZE};
+    use std::path::Path;
+
+    use super::{format_status_tooltip, generate_icon_rgba_32x32, ICON_SIZE, MAX_TOOLTIP_CHARS};
+    use crate::guard::PauseReasons;
+
+    #[test]
+    fn tooltip_reflects_active_paused_and_empty_states() {
+        let file = Path::new(r"C:\ws\930835837\Nier Park.mp4");
+        assert_eq!(
+            format_status_tooltip(PauseReasons::default(), None),
+            "fastwallpaper — Sem wallpaper ativo"
+        );
+        assert_eq!(
+            format_status_tooltip(PauseReasons::default(), Some(file)),
+            "fastwallpaper — Ativo\nNier Park"
+        );
+        let reasons = PauseReasons {
+            on_battery: true,
+            occluded: true,
+            ..PauseReasons::default()
+        };
+        assert_eq!(
+            format_status_tooltip(reasons, Some(file)),
+            "fastwallpaper — Pausado (bateria, oclusão)\nNier Park"
+        );
+        let long = "x".repeat(300);
+        let long_path = format!(r"C:\{long}.mp4");
+        let tip = format_status_tooltip(PauseReasons::default(), Some(Path::new(&long_path)));
+        assert_eq!(tip.chars().count(), MAX_TOOLTIP_CHARS);
+    }
 
     #[test]
     fn generated_tray_icon_has_valid_rgba_dimensions_and_opaque_center() {

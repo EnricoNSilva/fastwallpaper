@@ -28,4 +28,4 @@ Projeto em Rust (Windows 11 x64): papel de parede animado ultraleve com **Win32 
 - [x] **M1:** Spike Win32 `WorkerW` + deteccao DXGI `MINIMUM_POWER` (prova visual + `0 MiB` na dGPU)
 - [x] **M2:** Wrapper `libloading` para `libmpv-2.dll` (`d3d11va` na iGPU + MP4/WebM/GIF)
 - [x] **M3:** Guardiao *event-driven* (bateria AC/DC, fullscreen/maximizado, lock screen)
-- [ ] **M4:** Bandeja (`tray-icon`) + config TOML/IPC + scanner local/Steam Workshop (`431960`) + janela `--ui` (`egui`)
+- [x] **M4:** Bandeja (`tray-icon`) + config TOML/IPC + scanner local/Steam Workshop (`431960`) + janela `--ui` (`egui`)

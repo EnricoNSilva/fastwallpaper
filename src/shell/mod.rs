@@ -1,6 +1,8 @@
 //! Milestone 1: Integracao Win32 Progman -> WorkerW e selecao DXGI MINIMUM_POWER.
 //! Todo codigo `unsafe` de janela/desktop deve ficar isolado neste modulo.
 
+pub mod autostart;
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::Duration;
@@ -19,7 +21,8 @@ use windows::Win32::Graphics::Gdi::{
     HBRUSH, HGDIOBJ, PAINTSTRUCT,
 };
 use windows::Win32::System::Console::{
-    SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT,
+    AttachConsole, SetConsoleCtrlHandler, ATTACH_PARENT_PROCESS, CTRL_BREAK_EVENT,
+    CTRL_CLOSE_EVENT, CTRL_C_EVENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
@@ -89,6 +92,14 @@ pub fn acquire_single_instance() -> Result<Option<SingleInstanceGuard>> {
     }
 
     Ok(Some(SingleInstanceGuard { handle }))
+}
+
+/// Anexa ao console do terminal pai (build release sem console) para exibir saida de `--list`/`--reload`.
+pub fn attach_parent_console() {
+    // SAFETY: Apenas anexa ao console do processo pai se existir; falha e ignorada (ex.: aberto pela bandeja).
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
 }
 
 /// Solicita encerramento limpo do loop `GetMessageW` da janela hospedeira (ex.: item Sair da bandeja).

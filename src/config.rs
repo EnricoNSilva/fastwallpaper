@@ -129,6 +129,29 @@ impl AppConfig {
     }
 }
 
+/// Comando gravado na chave Run: caminho do executavel entre aspas (suporta espacos).
+pub fn autostart_command_for(exe: &Path) -> String {
+    format!("\"{}\"", exe.display())
+}
+
+/// Retorna `true` se `HKCU\...\Run\FastWallpaper` aponta para o executavel atual.
+pub fn is_autostart_enabled() -> Result<bool> {
+    let exe = std::env::current_exe().context("falha ao resolver executavel atual")?;
+    let expected = autostart_command_for(&exe);
+    Ok(crate::shell::autostart::read_value()?
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case(&expected)))
+}
+
+/// Ativa/desativa a inicializacao automatica com o Windows (sem Administrador).
+pub fn set_autostart_enabled(enabled: bool) -> Result<()> {
+    if enabled {
+        let exe = std::env::current_exe().context("falha ao resolver executavel atual")?;
+        crate::shell::autostart::write_value(&autostart_command_for(&exe))
+    } else {
+        crate::shell::autostart::delete_value()
+    }
+}
+
 /// Auto-detecta a pasta `workshop\content\431960` (Wallpaper Engine) na instalacao padrao
 /// da Steam ou em bibliotecas secundarias listadas em `libraryfolders.vdf`.
 pub fn detect_steam_workshop_dir() -> Option<PathBuf> {
@@ -178,7 +201,16 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{parse_steam_library_roots, AppConfig};
+    use super::{autostart_command_for, parse_steam_library_roots, AppConfig};
+
+    #[test]
+    fn autostart_command_quotes_paths_with_spaces() {
+        let exe = PathBuf::from(r"C:\Users\eoric\OneDrive - FEI\fastwallpaper\fastwallpaper.exe");
+        assert_eq!(
+            autostart_command_for(&exe),
+            r#""C:\Users\eoric\OneDrive - FEI\fastwallpaper\fastwallpaper.exe""#
+        );
+    }
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 

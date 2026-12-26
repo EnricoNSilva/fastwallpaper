@@ -1,6 +1,9 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod config;
 mod guard;
 mod library;
+mod logging;
 mod player;
 mod shell;
 mod tray;
@@ -20,11 +23,33 @@ struct CliArgs {
     list_only: bool,
 }
 
-fn main() -> Result<()> {
+fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        logging::write_fatal(&format!("panic: {info}"));
+    }));
+
+    let exit_code = match run() {
+        Ok(()) => 0,
+        Err(err) => {
+            let message = format!("{err:#}");
+            logging::write_fatal(&message);
+            eprintln!("Erro: {message}");
+            1
+        }
+    };
+    std::process::exit(exit_code);
+}
+
+fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if args.iter().any(|a| a == "--ui") {
         return ui::run_ui();
+    }
+
+    // Build release usa subsistema GUI: reaproveita o terminal pai apenas para comandos de CLI.
+    if args.iter().any(|a| a == "--list" || a == "--reload") {
+        shell::attach_parent_console();
     }
 
     let cli = parse_cli_args(&args)?;
@@ -87,6 +112,10 @@ fn main() -> Result<()> {
     power_guard.apply_to_player(mpv.as_mut())?;
 
     let system_tray = tray::SystemTray::new()?;
+    system_tray.set_status_tooltip(&tray::format_status_tooltip(
+        power_guard.reasons(),
+        mpv.as_ref().and_then(|m| m.current_file()),
+    ));
     if let Some(secs) = cli.duration_secs {
         println!(
             "[daemon] Bandeja ativa por {}s (pressione Ctrl+C ou clique em Sair na bandeja)...",
@@ -131,6 +160,11 @@ fn main() -> Result<()> {
         if let Err(err) = power_guard.poll_and_apply(mpv.as_mut()) {
             eprintln!("[guard] erro ao aplicar estado de pausa: {err:#}");
         }
+
+        system_tray.set_status_tooltip(&tray::format_status_tooltip(
+            power_guard.reasons(),
+            mpv.as_ref().and_then(|m| m.current_file()),
+        ));
     });
 
     // Ordem inversa de criacao obrigatoria: bandeja -> guardiao -> libmpv -> HWND desktop -> mutex.

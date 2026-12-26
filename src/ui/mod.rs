@@ -161,6 +161,7 @@ struct WallpaperUiApp {
     thumb_tx: Option<Sender<ThumbRequest>>,
     thumb_rx: Receiver<ThumbResult>,
     thumb_worker: Option<JoinHandle<()>>,
+    autostart_enabled: bool,
 }
 
 impl WallpaperUiApp {
@@ -189,6 +190,7 @@ impl WallpaperUiApp {
             thumb_tx,
             thumb_rx: res_rx,
             thumb_worker: worker,
+            autostart_enabled: config::is_autostart_enabled().unwrap_or(false),
         }
     }
 
@@ -498,6 +500,32 @@ impl WallpaperUiApp {
 
                     if changed {
                         self.save_and_signal("Preferências de pausa salvas e aplicadas");
+                    }
+
+                    ui.add_space(4.0);
+                    let mut autostart = self.autostart_enabled;
+                    if ui
+                        .checkbox(
+                            &mut autostart,
+                            RichText::new("Iniciar com o Windows").color(TEXT_PRIMARY),
+                        )
+                        .changed()
+                    {
+                        match config::set_autostart_enabled(autostart) {
+                            Ok(()) => {
+                                self.autostart_enabled = autostart;
+                                let msg = if autostart {
+                                    "Inicialização automática ativada"
+                                } else {
+                                    "Inicialização automática desativada"
+                                };
+                                self.set_status(msg, false);
+                            }
+                            Err(err) => self.set_status(
+                                format!("Erro ao alterar inicialização automática: {err:#}"),
+                                true,
+                            ),
+                        }
                     }
                 });
 
