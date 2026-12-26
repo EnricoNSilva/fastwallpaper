@@ -137,7 +137,7 @@ impl MpvPlayer {
         player.set_option_int64("wid", &mut wid_i64)?;
 
         // Flags obrigatorias de iGPU e orcamento enxuto de RAM/CPU.
-        let options: &[(&str, &str)] = &[
+        let required_options: &[(&str, &str)] = &[
             ("vo", "gpu"),
             ("gpu-api", "d3d11"),
             ("d3d11-adapter", igpu_adapter_name),
@@ -150,8 +150,8 @@ impl MpvPlayer {
             ("input-vo-keyboard", "no"),
             ("loop-file", "inf"),
             ("cache", "no"),
-            ("demuxer-max-bytes", "16MiB"),
-            ("demuxer-max-back-bytes", "4MiB"),
+            ("demuxer-max-bytes", "8MiB"),
+            ("demuxer-max-back-bytes", "2MiB"),
             ("panscan", "1.0"),
             ("idle", "yes"),
             ("keep-open", "yes"),
@@ -159,8 +159,37 @@ impl MpvPlayer {
             ("msg-level", "all=warn"),
         ];
 
-        for &(name, value) in options {
+        for &(name, value) in required_options {
             player.set_option_string(name, value)?;
+        }
+
+        // Otimizacoes best-effort de VRAM compartilhada (iGPU) e RAM (single-pass rgba8,
+        // swapchain-depth=1, flip model, pool enxuto de frames d3d11va e Lua/autoload desligados).
+        // Ignora silenciosamente caso alguma flag mude em versoes futuras da libmpv-2.dll.
+        let low_mem_options: &[(&str, &str)] = &[
+            ("scale", "bilinear"),
+            ("cscale", "bilinear"),
+            ("dscale", "bilinear"),
+            ("dither", "no"),
+            ("correct-downscaling", "no"),
+            ("linear-downscaling", "no"),
+            ("sigmoid-upscaling", "no"),
+            ("hdr-compute-peak", "no"),
+            ("fbo-format", "rgba8"),
+            ("swapchain-depth", "1"),
+            ("d3d11-flip", "yes"),
+            ("hwdec-extra-frames", "2"),
+            ("vd-lavc-threads", "2"),
+            ("demuxer-readahead-secs", "1"),
+            ("load-scripts", "no"),
+            ("ytdl", "no"),
+            ("sub-auto", "no"),
+            ("audio-file-auto", "no"),
+            ("gpu-shader-cache", "yes"),
+        ];
+
+        for &(name, value) in low_mem_options {
+            let _ = player.set_option_string(name, value);
         }
 
         // SAFETY: `player.handle` e valido e todas as opcoes pre-init ja foram aplicadas.

@@ -19,6 +19,8 @@ use windows::Win32::System::Console::{
     SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -39,6 +41,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const HOST_CLASS_NAME: PCWSTR = w!("FastWallpaperHostWindow");
 const TIMER_DURATION_ID: usize = 1;
+const TIMER_TRIM_WS_ID: usize = 2;
+const TRIM_WS_DELAY_MS: u32 = 1200;
 /// Cor escura GDI (RGB 18, 24, 30 em formato 0x00BBGGRR) para validacao visual do Milestone 1.
 const DARK_BG_COLOR: COLORREF = COLORREF(0x001E_1812);
 
@@ -306,6 +310,12 @@ impl DesktopHost {
             return Err(anyhow!("falha ao agendar timer de duracao da janela"));
         }
 
+        // Agenda trim unico das paginas frias de startup (libmpv-2.dll + compilador HLSL da iGPU).
+        // SAFETY: `self.hwnd` e valido nesta thread; o timer one-shot e removido ao disparar ou no Drop.
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_TRIM_WS_ID, TRIM_WS_DELAY_MS, None);
+        }
+
         let mut msg = MSG::default();
         loop {
             // SAFETY: GetMessageW bloqueia sem busy-wait aguardando mensagens da thread atual.
@@ -335,6 +345,7 @@ impl Drop for DesktopHost {
 
         // SAFETY: `self.hwnd` pertence a esta instancia e ainda e valido ate DestroyWindow.
         unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_TRIM_WS_ID);
             let _ = KillTimer(self.hwnd, TIMER_DURATION_ID);
             let _ = DestroyWindow(self.hwnd);
         }
@@ -606,6 +617,15 @@ unsafe extern "system" fn host_wnd_proc(
             LRESULT(0)
         }
         WM_TIMER => {
+            if wparam.0 == TIMER_TRIM_WS_ID {
+                // SAFETY: Remove o timer one-shot e libera paginas frias de inicializacao;
+                // as paginas quentes do loop de decodificacao permanecem residentes.
+                unsafe {
+                    let _ = KillTimer(hwnd, TIMER_TRIM_WS_ID);
+                    let _ = K32EmptyWorkingSet(GetCurrentProcess());
+                }
+                return LRESULT(0);
+            }
             if wparam.0 == TIMER_DURATION_ID {
                 // SAFETY: Encerra timer e solicita saida limpa do loop GetMessageW.
                 unsafe {
