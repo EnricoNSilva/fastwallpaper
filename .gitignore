@@ -1,0 +1,17 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Binarios nativos locais (libmpv-2.dll)
+/vendor/*.dll
+/vendor/*.lib
+/vendor/*.pdb
+/vendor/*.7z
+/vendor/*.zip
+
+# Configs e logs de teste locais
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
