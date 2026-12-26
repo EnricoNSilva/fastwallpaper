@@ -77,7 +77,6 @@ impl AppConfig {
     }
 
     /// Salva atomicamente em `%APPDATA%\fastwallpaper\config.toml`.
-    #[allow(dead_code)]
     pub fn save(&self) -> Result<PathBuf> {
         let path = Self::default_path()?;
         self.save_to_path(&path)?;

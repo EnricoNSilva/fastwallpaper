@@ -51,6 +51,13 @@ static DIRTY_SESSION: AtomicBool = AtomicBool::new(false);
 static SESSION_LOCKED_SIGNAL: AtomicBool = AtomicBool::new(false);
 static RELOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+/// Verifica se a janela oculta `FastWallpaperGuardEventWindow` do daemon esta ativa
+/// sem enviar mensagens nem disparar reload.
+pub fn is_daemon_running() -> bool {
+    // SAFETY: `FindWindowW` apenas consulta a existencia da janela top-level oculta na sessao.
+    matches!(unsafe { FindWindowW(GUARD_CLASS_NAME, PCWSTR::null()) }, Ok(h) if !h.is_invalid())
+}
+
 /// Localiza a janela oculta `FastWallpaperGuardEventWindow` do daemon ativo e envia
 /// `WM_APP_RELOAD` via `PostMessageW` (IPC ultraleve sem threads extras).
 pub fn signal_daemon_reload() -> bool {

@@ -6,7 +6,10 @@ description = "Ultraleve gerenciador de papel de parede animado para Windows 11 
 
 [dependencies]
 anyhow = "1.0"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif"] }
 libloading = "0.8"
+rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
@@ -30,13 +33,7 @@ windows = { version = "0.58", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# Dependencias planejadas para milestones futuros (adicionar somente quando entrar no milestone):
-# M2: libloading = "0.8"
-# M4: serde = { version = "1", features = ["derive"] }
-# M4: toml = "0.8"
-# M4: serde_json = "1"
-# M4: tray-icon = "0.19"
-# M4: eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+# Todas as dependencias de todos os milestones (M1-M4) estao declaradas acima.
 
 [profile.release]
 opt-level = "s"
