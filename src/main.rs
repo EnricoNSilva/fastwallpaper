@@ -17,6 +17,8 @@ const DEFAULT_DURATION_SECS: u64 = 8;
 struct CliArgs {
     duration_secs: u64,
     file: Option<PathBuf>,
+    pause_on_battery: bool,
+    pause_on_occlusion: bool,
 }
 
 fn main() -> Result<()> {
@@ -39,22 +41,40 @@ fn main() -> Result<()> {
     let host = shell::DesktopHost::create()?;
 
     if let Some(media_path) = cli.file {
-        let mpv = player::MpvPlayer::new(host.hwnd_raw(), &gpu.name)?;
+        let mut mpv = player::MpvPlayer::new(host.hwnd_raw(), &gpu.name)?;
         mpv.load_file(&media_path)?;
 
+        let mut power_guard = guard::PowerOcclusionGuard::new(
+            host.hwnd_raw(),
+            guard::GuardPolicy {
+                pause_on_battery: cli.pause_on_battery,
+                pause_on_occlusion: cli.pause_on_occlusion,
+            },
+        )?;
+        power_guard.apply_to_player(&mut mpv)?;
+
         println!(
-            "[m2] Reproduzindo '{}' atras dos icones por {}s (pressione Ctrl+C para encerrar antes)...",
+            "[m3] Reproduzindo '{}' atras dos icones por {}s (pressione Ctrl+C para encerrar antes)...",
             media_path.display(),
             cli.duration_secs
         );
 
-        let loop_res = host.run_event_loop(Duration::from_secs(cli.duration_secs));
-        // Ordem inversa de criacao obrigatoria: destruir libmpv antes do HWND hospedeiro.
+        let loop_res =
+            host.run_event_loop_with_hook(Duration::from_secs(cli.duration_secs), || {
+                if let Err(err) = power_guard.poll_and_apply(&mut mpv) {
+                    eprintln!("[guard] erro ao aplicar estado de pausa: {err:#}");
+                }
+            });
+
+        // Ordem inversa de criacao obrigatoria: desinstalar hooks/janela de eventos -> libmpv -> HWND desktop.
+        drop(power_guard);
         drop(mpv);
         drop(host);
         loop_res?;
 
-        println!("[m2] Encerrado com liberacao do libmpv e restauracao limpa do papel de parede.");
+        println!(
+            "[m3] Encerrado com limpeza do guardiao, liberacao do libmpv e restauracao do papel de parede."
+        );
         return Ok(());
     }
 
@@ -73,6 +93,8 @@ fn main() -> Result<()> {
 fn parse_cli_args(args: &[String]) -> Result<CliArgs> {
     let mut duration_secs = DEFAULT_DURATION_SECS;
     let mut file = None;
+    let mut pause_on_battery = true;
+    let mut pause_on_occlusion = true;
     let mut iter = args.iter();
 
     while let Some(arg) = iter.next() {
@@ -90,6 +112,10 @@ fn parse_cli_args(args: &[String]) -> Result<CliArgs> {
             file = Some(PathBuf::from(value));
         } else if let Some(value) = arg.strip_prefix("--file=") {
             file = Some(PathBuf::from(value));
+        } else if arg == "--no-pause-battery" {
+            pause_on_battery = false;
+        } else if arg == "--no-pause-occlusion" {
+            pause_on_occlusion = false;
         } else {
             return Err(anyhow!("argumento desconhecido: '{}'", arg));
         }
@@ -98,6 +124,8 @@ fn parse_cli_args(args: &[String]) -> Result<CliArgs> {
     Ok(CliArgs {
         duration_secs,
         file,
+        pause_on_battery,
+        pause_on_occlusion,
     })
 }
 

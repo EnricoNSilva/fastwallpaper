@@ -13,7 +13,7 @@ Projeto em Rust (Windows 11 x64): papel de parede animado ultraleve com **Win32 
 
 ## Regras de Codigo e Seguranca
 - **Zero `.unwrap()` / `.expect()`** em caminhos de producao: usar `anyhow::Result` / `thiserror`.
-- **Isolamento de `unsafe`:** permitido exclusivamente em `src/shell/` (Win32/DXGI) e `src/player/` (FFI `libloading` do `libmpv`). Toda funcao `unsafe` deve ter comentario `// SAFETY:`.
+- **Isolamento de `unsafe`:** permitido exclusivamente em `src/shell/` (Win32/DXGI), `src/player/` (FFI `libloading` do `libmpv`) e `src/guard/` (eventos/hooks Win32 de energia, sessao e oclusao, mantendo `PauseReasons` puro sem FFI). Toda funcao/bloco `unsafe` deve ter comentario `// SAFETY:`.
 - **Limpeza garantida:** ao sair (Ctrl+C, bandeja ou panic), restaurar o desktop normalmente para nao deixar tela preta.
 - **Planejamento antes de editar `unsafe`:** apresentar mini-plano de 3-5 linhas antes de alterar codigo Win32/FFI.
 

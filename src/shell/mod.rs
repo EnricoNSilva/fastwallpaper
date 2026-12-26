@@ -292,6 +292,15 @@ impl DesktopHost {
 
     /// Executa o loop de mensagens Win32 ate expirar `duration` ou receber `Ctrl+C`.
     pub fn run_event_loop(&self, duration: Duration) -> Result<()> {
+        self.run_event_loop_with_hook(duration, || {})
+    }
+
+    /// Executa o loop `GetMessageW` invocando `on_dispatch` apos cada mensagem processada
+    /// (permite sincronizar o guardiao event-driven na mesma thread sem busy-wait).
+    pub fn run_event_loop_with_hook<F>(&self, duration: Duration, mut on_dispatch: F) -> Result<()>
+    where
+        F: FnMut(),
+    {
         STOP_REQUESTED.store(false, Ordering::SeqCst);
 
         // SAFETY: `console_ctrl_handler` tem assinatura Win32 valida e usa apenas atomics + PostMessageW.
@@ -318,7 +327,7 @@ impl DesktopHost {
 
         let mut msg = MSG::default();
         loop {
-            // SAFETY: GetMessageW bloqueia sem busy-wait aguardando mensagens da thread atual.
+            // SAFETY: GetMessageW bloqueia sem busy-wait aguardando mensagens de todas as janelas da thread atual.
             let status = unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) };
             if status.0 <= 0 {
                 break;
@@ -328,6 +337,7 @@ impl DesktopHost {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            on_dispatch();
         }
 
         // SAFETY: Remove o handler antes de retornar para evitar callbacks apos o encerramento.

@@ -97,6 +97,7 @@ impl MpvApi {
 pub struct MpvPlayer {
     handle: *mut MpvHandle,
     api: MpvApi,
+    is_paused: bool,
     // Mantem a DLL carregada durante todo o ciclo de vida e depois do `mpv_terminate_destroy` no Drop.
     _library: Library,
 }
@@ -129,6 +130,7 @@ impl MpvPlayer {
         let mut player = Self {
             handle,
             api,
+            is_paused: false,
             _library: library,
         };
 
@@ -236,9 +238,13 @@ impl MpvPlayer {
         Ok(())
     }
 
-    /// Pausa ou retoma a decodificacao real (`pause=yes`/`no`) sem busy-wait.
-    #[allow(dead_code)]
-    pub fn set_paused(&self, paused: bool) -> Result<()> {
+    /// Pausa ou retoma a decodificacao real (`pause=yes`/`no`) sem busy-wait,
+    /// enviando comando ao `libmpv` somente quando o estado efetivo mudar.
+    pub fn set_paused(&mut self, paused: bool) -> Result<()> {
+        if self.is_paused == paused {
+            return Ok(());
+        }
+
         let name = CString::new("pause").context("falha ao criar CString 'pause'")?;
         let value = CString::new(if paused { "yes" } else { "no" })
             .context("falha ao criar CString de pausa")?;
@@ -247,7 +253,14 @@ impl MpvPlayer {
         let status = unsafe {
             (self.api.mpv_set_property_string)(self.handle, name.as_ptr(), value.as_ptr())
         };
-        self.check_status(status, "mpv_set_property_string(pause)")
+        self.check_status(status, "mpv_set_property_string(pause)")?;
+        self.is_paused = paused;
+        Ok(())
+    }
+
+    /// Retorna o ultimo estado efetivo de pausa aplicado no `libmpv`.
+    pub fn is_paused(&self) -> bool {
+        self.is_paused
     }
 
     /// Drena eventos pendentes sem bloquear (util para diagnostico e integracao no M3/M4).
